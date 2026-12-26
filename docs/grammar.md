@@ -74,7 +74,7 @@ stmt        = ('let' | 'const') binding (':' type)? ('=' expr)? ';'
 binding     = IDENT | '(' binding,* ')' | '{' IDENT,* '}'
 ```
 
-A binding takes a value apart and has to fit it (E0233): `const (low, high) = bounds;`, `const { name, age } = person;`.
+A binding takes a value apart and has to fit it (E0233): `const (low, high) = bounds;`, `const { name, age } = person;`. Only a single name can stand without a value, and then needs its type: `let count: Int;`.
 
 A statement that ends in a block (`if`, `while`, `for`, `match`, `{ … }`) needs no `;` and ends at its `}`. Only `as` and `?` continue it. A `.` starts a new expression, so a function can end with a loop and then `.none`; put the block in parentheses to call a method on it.
 

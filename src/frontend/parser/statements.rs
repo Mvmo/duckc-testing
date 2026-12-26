@@ -1,10 +1,10 @@
-//! Blocks, statements, `if`, `while`, `for` and `match`.
+//! Statements, blocks and the expressions made of them (`if`, `while`, `for`, `match`), with their patterns.
 
-use super::expected::Expected;
+use super::errors::{Expected, SyntaxError};
 use super::{BraceAfterName, Parser};
-use crate::diagnostics::codes::{UNEXPECTED_TOKEN, UNTERMINATED};
+use crate::diagnostics::codes::UNTERMINATED;
 use crate::frontend::ast::*;
-use crate::frontend::token::TokenKind;
+use crate::frontend::lexer::{Token, TokenKind};
 
 impl Parser<'_> {
     pub(super) fn parse_if(&mut self) -> IfExpr {
@@ -72,7 +72,7 @@ impl Parser<'_> {
 
             if self.eat(TokenKind::Comma).is_none() {
                 if needs_comma && !self.is_at(TokenKind::CloseBrace) {
-                    self.error_expected(Expected::CommaOrCloseBrace);
+                    self.report_expected(Expected::CommaOrCloseBrace);
                 }
 
                 if self.current.span.start == before {
@@ -111,8 +111,7 @@ impl Parser<'_> {
             return atom;
         }
 
-        let expr = self.parse_postfix(atom);
-        self.parse_rest_of_expr(expr)
+        self.parse_rest_of_expr(atom)
     }
 
     fn at_next_arm(&mut self) -> bool {
@@ -138,7 +137,7 @@ impl Parser<'_> {
             return Block {
                 statements,
                 tail,
-                span: self.span(self.previous_end, self.previous_end),
+                span: self.missing_span(),
             };
         }
 
@@ -148,7 +147,7 @@ impl Parser<'_> {
         while !self.is_at(TokenKind::CloseBrace) && !self.is_at(TokenKind::EndOfFile) {
             if let Some(previous_tail) = tail.take() {
                 // It was not the last expression, so its `;` is missing.
-                statements.push(expression_statement(*previous_tail, false));
+                statements.push(expression_statement(*previous_tail, None));
             }
 
             let before = self.current.span.start;
@@ -176,13 +175,7 @@ impl Parser<'_> {
             };
 
             if let Some(semicolon) = self.eat(TokenKind::Semicolon) {
-                statements.push(Stmt {
-                    span: expr.span.cover(semicolon.span),
-                    kind: StmtKind::Expr {
-                        expr,
-                        has_semicolon: true,
-                    },
-                });
+                statements.push(expression_statement(expr, Some(semicolon)));
             } else if self.is_at(TokenKind::CloseBrace) || expr.kind.is_block_like() {
                 tail = Some(Box::new(expr));
 
@@ -191,18 +184,12 @@ impl Parser<'_> {
                 }
             } else {
                 if self.error_count == errors_before && !matches!(expr.kind, ExprKind::Error) {
-                    let position = self.span(self.previous_end, self.previous_end);
-                    self.error_at(
-                        UNEXPECTED_TOKEN,
-                        position,
-                        format!(
-                            "expected `;` after this expression, found {}",
-                            self.current.kind.describe()
-                        ),
-                    );
+                    let position = self.missing_span();
+                    let found = self.current.kind;
+                    self.report_error(SyntaxError::MissingSemicolon(found), position);
                 }
 
-                statements.push(expression_statement(expr, false));
+                statements.push(expression_statement(expr, None));
 
                 if self.current.span.start == before {
                     self.advance();
@@ -220,7 +207,7 @@ impl Parser<'_> {
             // Another unclosed bracket already swallowed the rest of the file.
             let last = self.diagnostics.last();
             self.is_recovering = last.is_some_and(|last| last.code == UNTERMINATED);
-            self.error_expected(Expected::Token(TokenKind::CloseBrace));
+            self.report_expected(Expected::Token(TokenKind::CloseBrace));
         }
 
         Block {
@@ -250,8 +237,7 @@ impl Parser<'_> {
             return atom;
         }
 
-        let expr = self.parse_postfix(atom);
-        self.parse_rest_of_expr(expr)
+        self.parse_rest_of_expr(atom)
     }
 
     /// `name`, `(low, high)` or `{ name, age }`.
@@ -289,7 +275,13 @@ impl Parser<'_> {
         let keyword = self.advance();
         let binding = self.parse_binding();
         let type_expr = self.eat(TokenKind::Colon).map(|_| self.parse_type());
-        let value = self.eat(TokenKind::Equals).map(|_| self.parse_expr());
+        // Only a single name can get its value later.
+        let has_value = match binding.kind {
+            BindingKind::Name(_) => self.eat(TokenKind::Equals),
+            _ => self.expect(TokenKind::Equals),
+        };
+
+        let value = has_value.map(|_| self.parse_expr());
         self.expect(TokenKind::Semicolon);
 
         Stmt {
@@ -305,12 +297,189 @@ impl Parser<'_> {
     }
 }
 
-fn expression_statement(expr: Expr, has_semicolon: bool) -> Stmt {
+fn expression_statement(expr: Expr, semicolon: Option<Token>) -> Stmt {
     Stmt {
-        span: expr.span,
+        span: semicolon.map_or(expr.span, |semicolon| expr.span.cover(semicolon.span)),
         kind: StmtKind::Expr {
             expr,
-            has_semicolon,
+            has_semicolon: semicolon.is_some(),
         },
+    }
+}
+
+// Patterns
+
+impl Parser<'_> {
+    fn parse_pattern(&mut self) -> Pattern {
+        let first = self.parse_single_pattern();
+        if !self.is_at(TokenKind::Pipe) {
+            return first;
+        }
+
+        let start = first.span;
+        let mut alternatives = vec![first];
+        while self.eat(TokenKind::Pipe).is_some() {
+            alternatives.push(self.parse_single_pattern());
+        }
+
+        Pattern {
+            kind: PatternKind::Alternatives(alternatives),
+            span: self.span_from(start),
+        }
+    }
+
+    fn parse_single_pattern(&mut self) -> Pattern {
+        let start = self.current.span;
+        self.enter(start);
+
+        let kind = match self.current.kind {
+            _ if self.at_identifier("_") => {
+                self.advance();
+                PatternKind::Wildcard
+            }
+            TokenKind::Identifier if self.peek(1).kind == TokenKind::Colon => {
+                let name = self.expect_identifier();
+                self.advance();
+
+                PatternKind::TypedBinding {
+                    name,
+                    type_expr: self.parse_type(),
+                }
+            }
+            TokenKind::Dot => {
+                self.advance();
+                let name = self.expect_word(Expected::TagName);
+                let payload =
+                    self.parse_tag_payload(&name, Self::parse_pattern, |elements, span| Pattern {
+                        kind: PatternKind::Tuple(elements),
+                        span,
+                    });
+
+                PatternKind::Tag { name, payload }
+            }
+            TokenKind::OpenParen if self.at_tuple_pattern() => {
+                self.advance();
+                PatternKind::Tuple(self.parse_list(TokenKind::CloseParen, Self::parse_pattern))
+            }
+            TokenKind::Int
+            | TokenKind::Minus
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Char { .. }
+            | TokenKind::String { .. } => PatternKind::Literal(Box::new(self.parse_literal())),
+            TokenKind::Identifier if self.at_single_name() => {
+                PatternKind::Name(self.expect_identifier())
+            }
+            // A `|` separates patterns here, so `Int[] | 5` works like `5 | Int[]`.
+            _ => PatternKind::Type(self.parse_intersection_type()),
+        };
+
+        self.depth -= 1;
+
+        Pattern {
+            kind,
+            span: self.span_from(start),
+        }
+    }
+
+    /// A single name, such as `user` in `.some(user)`. Name resolution decides whether it binds the value or names a type.
+    fn at_single_name(&self) -> bool {
+        !self.at_identifier("_")
+            && matches!(
+                self.peek(1).kind,
+                TokenKind::CloseParen
+                    | TokenKind::Comma
+                    | TokenKind::Pipe
+                    | TokenKind::FatArrow
+                    | TokenKind::If
+            )
+    }
+
+    /// A number, string, character or boolean. `Float` literals are reported, because comparing them for equality is rarely intended.
+    /// Does not parse a full expression:
+    /// `at_next_arm` tries a pattern in the middle of an arm body, so nested matches would be parsed twice per level.
+    fn parse_literal(&mut self) -> Expr {
+        let minus = self.eat(TokenKind::Minus);
+        let start = minus.map_or(self.current.span, |minus| minus.span);
+
+        let value = match self.current.kind {
+            TokenKind::Int
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Char { .. }
+            | TokenKind::String { .. } => self.parse_atom(),
+            TokenKind::Identifier => {
+                let path = self.parse_path();
+                Expr {
+                    span: path.span,
+                    kind: ExprKind::Path(path),
+                }
+            }
+            _ => Expr {
+                span: start,
+                kind: ExprKind::Error,
+            },
+        };
+
+        let literal = match minus {
+            Some(minus) => Expr {
+                span: minus.span.cover(value.span),
+                kind: ExprKind::Unary {
+                    operator: UnaryOperator {
+                        kind: UnaryOperatorKind::Negate,
+                        span: minus.span,
+                    },
+                    operand: Box::new(value),
+                },
+            },
+            None => value,
+        };
+
+        let number = match &literal.kind {
+            ExprKind::Unary { operand, .. } => &operand.kind,
+            kind => kind,
+        };
+
+        match number {
+            ExprKind::Float(_) => self.report_error(SyntaxError::FloatPattern, literal.span),
+            ExprKind::Int(_) => {}
+            _ if minus.is_some() => self.report_error(SyntaxError::NumberAfterMinus, literal.span),
+            _ => {}
+        }
+
+        literal
+    }
+
+    /// `(Int, String)` is a tuple. `(Map<String, Int>)` and `(Int, String)[]` are types.
+    fn at_tuple_pattern(&self) -> bool {
+        let mut lexer = self.lexer.clone();
+        let mut token = self.current;
+        let mut depth = 0_usize;
+        let mut has_comma = false;
+        loop {
+            match token.kind {
+                TokenKind::OpenParen
+                | TokenKind::OpenBracket
+                | TokenKind::OpenBrace
+                | TokenKind::Less => depth += 1,
+                TokenKind::CloseParen
+                | TokenKind::CloseBracket
+                | TokenKind::CloseBrace
+                | TokenKind::Greater => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return has_comma && lexer.next_token().kind != TokenKind::OpenBracket;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => has_comma = true,
+                TokenKind::FatArrow
+                | TokenKind::If
+                | TokenKind::Semicolon
+                | TokenKind::EndOfFile => return has_comma,
+                _ => {}
+            }
+
+            token = lexer.next_token();
+        }
     }
 }

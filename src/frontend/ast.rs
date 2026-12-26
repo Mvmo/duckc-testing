@@ -2,8 +2,6 @@
 //! Nothing is desugared and parentheses are kept, so the formatter and the language server can reproduce the source.
 //! Syntax errors leave `Error` nodes in the tree.
 
-pub mod visit;
-
 use crate::source::{Span, Symbol, Symbols};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -17,12 +15,6 @@ pub struct Ident {
     pub name: Symbol,
     pub span: Span,
 }
-
-/// `.none`, which is `null` in JSON (ADR 0018).
-pub const NONE_TAG: &str = "none";
-
-/// `.undefined`, a field that is absent from JSON (ADR 0017).
-pub const UNDEFINED_TAG: &str = "undefined";
 
 /// `a::b::c`, or `::a::b` when `is_rooted`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -220,7 +212,7 @@ pub struct Param {
     pub span: Span,
 }
 
-/// `extend Type with impl { ... }`, or `extend<T> Type<T> with impl { ... }` for every `T`.
+/// `extend Type { ... }`, or `extend<T> Type<T> { ... }` for every `T`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct ExtendItem {
     pub generics: Vec<GenericParam>,
@@ -245,13 +237,13 @@ pub struct TestItem {
     pub span: Span,
 }
 
-/// A top-level `let` or `const` with mandatory type.
+/// A top-level `let` or `const`.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Global {
     pub is_const: bool,
     pub keyword: Span,
     pub name: Ident,
-    /// Optional if the value is a literal: `const LIMIT = 3;`.
+    /// Only optional if the value is a literal: `const LIMIT = 3;`.
     pub type_expr: Option<TypeExpr>,
     pub value: Expr,
     pub span: Span,
@@ -269,6 +261,15 @@ pub struct ModuleItem {
 pub struct TypeExpr {
     pub kind: TypeExprKind,
     pub span: Span,
+}
+
+impl TypeExpr {
+    pub fn of_path(path: Path, arguments: Vec<Self>) -> Self {
+        Self {
+            span: path.span,
+            kind: TypeExprKind::Path { path, arguments },
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -323,36 +324,6 @@ pub struct Block {
     /// The final expression without `;`, which is the value of the block.
     pub tail: Option<Box<Expr>>,
     pub span: Span,
-}
-
-impl Expr {
-    /// `7` or `-7`, which can take any number type.
-    pub fn is_int_literal(&self) -> bool {
-        match &self.kind {
-            ExprKind::Int(_) => true,
-            ExprKind::Unary { operator, operand } => {
-                operator.kind == UnaryOperatorKind::Negate && operand.is_int_literal()
-            }
-            _ => false,
-        }
-    }
-
-    /// Whether the expression contains a `[]`, whose element type depends on the context.
-    pub fn has_empty_array(&self) -> bool {
-        match &self.kind {
-            ExprKind::Array(elements) => {
-                elements.is_empty() || elements.iter().any(Expr::has_empty_array)
-            }
-            ExprKind::Tuple(elements) => elements.iter().any(Expr::has_empty_array),
-            ExprKind::Duck(fields) => fields.iter().any(|field| field.value.has_empty_array()),
-            ExprKind::Tag { payload, .. } => payload
-                .as_ref()
-                .is_some_and(|payload| payload.has_empty_array()),
-            ExprKind::Parenthesized(inner) => inner.has_empty_array(),
-            ExprKind::Block(block) => block.has_empty_array(),
-            _ => false,
-        }
-    }
 }
 
 impl Block {
@@ -450,6 +421,44 @@ pub struct Expr {
     pub span: Span,
 }
 
+impl Expr {
+    /// `7`, `-7` or `(7)`, which can take any number type.
+    pub fn is_int_literal(&self) -> bool {
+        match &self.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Parenthesized(inner) => inner.is_int_literal(),
+            ExprKind::Unary { operator, operand } => {
+                operator.kind == UnaryOperatorKind::Negate && operand.is_int_literal()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn without_parentheses(&self) -> &Self {
+        match &self.kind {
+            ExprKind::Parenthesized(inner) => inner.without_parentheses(),
+            _ => self,
+        }
+    }
+
+    /// Whether the expression contains a `[]`, whose element type depends on the context.
+    pub fn has_empty_array(&self) -> bool {
+        match &self.kind {
+            ExprKind::Array(elements) => {
+                elements.is_empty() || elements.iter().any(Expr::has_empty_array)
+            }
+            ExprKind::Tuple(elements) => elements.iter().any(Expr::has_empty_array),
+            ExprKind::Duck(fields) => fields.iter().any(|field| field.value.has_empty_array()),
+            ExprKind::Tag { payload, .. } => payload
+                .as_ref()
+                .is_some_and(|payload| payload.has_empty_array()),
+            ExprKind::Parenthesized(inner) => inner.has_empty_array(),
+            ExprKind::Block(block) => block.has_empty_array(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum ExprKind {
     Int(u64),
@@ -531,6 +540,25 @@ pub enum ExprKind {
     Markup(Box<MarkupNode>),
     Parenthesized(Box<Expr>),
     Error,
+}
+
+impl ExprKind {
+    /// These need no `;` as a statement.
+    pub fn is_block_like(&self) -> bool {
+        if let ExprKind::Async(inner) | ExprKind::Defer(inner) = self {
+            return matches!(inner.kind, ExprKind::Block(_));
+        }
+
+        matches!(
+            self,
+            ExprKind::Block(_)
+                | ExprKind::If(_)
+                | ExprKind::While { .. }
+                | ExprKind::For(_)
+                | ExprKind::Match(_)
+                | ExprKind::GoBlock(_)
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -772,70 +800,56 @@ impl BinaryOperatorKind {
             BinaryOperatorKind::Range => "..",
         }
     }
+
+    pub fn precedence(self) -> Precedence {
+        match self {
+            BinaryOperatorKind::Or => Precedence::Or,
+            BinaryOperatorKind::And => Precedence::And,
+            BinaryOperatorKind::Equal | BinaryOperatorKind::NotEqual => Precedence::Equality,
+            BinaryOperatorKind::Less
+            | BinaryOperatorKind::LessEqual
+            | BinaryOperatorKind::Greater
+            | BinaryOperatorKind::GreaterEqual => Precedence::Comparison,
+            BinaryOperatorKind::Range => Precedence::Range,
+            BinaryOperatorKind::Add
+            | BinaryOperatorKind::Subtract
+            | BinaryOperatorKind::BitOr
+            | BinaryOperatorKind::BitXor => Precedence::Additive,
+            BinaryOperatorKind::Multiply
+            | BinaryOperatorKind::Divide
+            | BinaryOperatorKind::Remainder
+            | BinaryOperatorKind::BitAnd
+            | BinaryOperatorKind::ShiftLeft
+            | BinaryOperatorKind::ShiftRight => Precedence::Multiplicative,
+        }
+    }
+}
+
+/// The precedence of infix operators, from loosest to tightest. See docs/grammar.md.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Precedence {
+    Or,
+    And,
+    Equality,
+    Comparison,
+    Range,
+    /// `+` and `-`, and as in Go also `|` and `^`.
+    Additive,
+    /// `*`, `/` and `%`, and as in Go also `&`, `<<` and `>>`.
+    Multiplicative,
+    /// `->` and `as`, so `a -> f() as Int -> g()` reads from left to right.
+    Pipe,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AssignOperator {
-    pub kind: AssignOperatorKind,
+    /// `+` for `+=`, `None` for `=`.
+    pub binary: Option<BinaryOperatorKind>,
     pub span: Span,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AssignOperatorKind {
-    Assign,
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Remainder,
-    ShiftLeft,
-    ShiftRight,
-}
-
-impl AssignOperatorKind {
-    /// `+` for `+=`, `None` for `=`.
-    pub fn binary(self) -> Option<BinaryOperatorKind> {
-        match self {
-            AssignOperatorKind::Assign => None,
-            AssignOperatorKind::Add => Some(BinaryOperatorKind::Add),
-            AssignOperatorKind::Subtract => Some(BinaryOperatorKind::Subtract),
-            AssignOperatorKind::Multiply => Some(BinaryOperatorKind::Multiply),
-            AssignOperatorKind::Divide => Some(BinaryOperatorKind::Divide),
-            AssignOperatorKind::Remainder => Some(BinaryOperatorKind::Remainder),
-            AssignOperatorKind::ShiftLeft => Some(BinaryOperatorKind::ShiftLeft),
-            AssignOperatorKind::ShiftRight => Some(BinaryOperatorKind::ShiftRight),
-        }
-    }
-
-    pub fn symbol(self) -> &'static str {
-        match self {
-            AssignOperatorKind::Assign => "=",
-            AssignOperatorKind::Add => "+=",
-            AssignOperatorKind::Subtract => "-=",
-            AssignOperatorKind::Multiply => "*=",
-            AssignOperatorKind::Divide => "/=",
-            AssignOperatorKind::Remainder => "%=",
-            AssignOperatorKind::ShiftLeft => "<<=",
-            AssignOperatorKind::ShiftRight => ">>=",
-        }
-    }
-}
-
-impl ExprKind {
-    /// These need no `;` as a statement.
-    pub fn is_block_like(&self) -> bool {
-        if let ExprKind::Async(inner) | ExprKind::Defer(inner) = self {
-            return matches!(inner.kind, ExprKind::Block(_));
-        }
-
-        matches!(
-            self,
-            ExprKind::Block(_)
-                | ExprKind::If(_)
-                | ExprKind::While { .. }
-                | ExprKind::For(_)
-                | ExprKind::Match(_)
-                | ExprKind::GoBlock(_)
-        )
+impl AssignOperator {
+    pub fn symbol(self) -> String {
+        format!("{}=", self.binary.map_or("", BinaryOperatorKind::symbol))
     }
 }
