@@ -7,7 +7,7 @@
 
 JSON tells three things apart: a field with a value, a field that is `null`, and a field that is not there at all. A request that changes part of a record (`PATCH`) needs all three: `{"note": null}` clears the note, `{}` leaves it as it is.
 
-Duck has `.none` for the value that is not there (ADR 0018). A field of type `T | .none` that is missing in JSON reads as `.none` (`tests/run/tags/missing_json_fields.duck`), and `to_json` writes `.none` as `null`. So Duck reads `{}` and `{"note": null}` the same way, and it cannot write a field that is left out.
+Duck has `.none` for the value that is not there (ADR 0018). A field of type `T | .none` that is missing in JSON reads as `.none` (`missing_json_fields` in `tests/run/tags.duck`), and `to_json` writes `.none` as `null`. So Duck reads `{}` and `{"note": null}` the same way, and it cannot write a field that is left out.
 
 ## Decision
 
@@ -44,7 +44,7 @@ fn apply(change: NoteChange, note: Note) -> Note {
 - The name is the one of JavaScript, and it reads well in a `match`.
 - A struct with `.undefined` in a field can still be built in Duck; nothing forces the tag to come from JSON.
 - Schemas (ADR 0010) can use the same rule for fields that a form leaves out.
-- Only the JSON code in `runtime/duckrt/json.go` changes; the type system already knows tags. `tests/run/tags/undefined_json_fields.duck` shows all cases.
+- Only the JSON code in `runtime/duckrt/json.go` changes; the type system already knows tags. `undefined_json_fields` in `tests/run/tags.duck` shows all cases.
 
 ## Alternatives considered
 

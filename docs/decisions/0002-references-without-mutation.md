@@ -49,7 +49,7 @@ fn main() {
 - **Ducks and method values:** a struct's methods used as duck fields act on the value stored in the duck (its own copy), consistent with value semantics.
 - **Go backend:** methods of structs, and all that change `self`, get a pointer to it. Read-only methods on `const` values need no copy.
 - **Inline Go:** a method whose `go { … }` code assigns to a place starting with `(*self)` is mutating. Writing through a pointer held by `self` is not, which is how `Mutex` shares state (point 6).
-- **Through a reference it is always E0303,** even when the root binding is `const`, because `let` would not help.
+- **Assigning through a reference is always E0303,** even when the root binding is `const`, because `let` would not help.
 
 ## Alternatives considered
 

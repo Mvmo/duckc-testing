@@ -38,7 +38,7 @@ match (left, right) {
 
 ## Evidence
 
-`src/backend/typechecker/exhaustiveness.rs` computes the missing cases with the algorithm for pattern matrices by Maranget ([*Warnings for pattern matching*](http://moscova.inria.fr/~maranget/papers/warn/index.html)), specialized to Duck's unions. Its work grows with the patterns that are written, not with the size of the types.
+`src/backend/typechecker/patterns.rs` computes the missing cases with the algorithm for pattern matrices by Maranget ([*Warnings for pattern matching*](http://moscova.inria.fr/~maranget/papers/warn/index.html)), specialized to Duck's unions. Its work grows with the patterns that are written, not with the size of the types.
 
 ## Consequences
 

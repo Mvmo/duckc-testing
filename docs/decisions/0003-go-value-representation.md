@@ -9,7 +9,7 @@ How a Duck value looks in Go decides how structs, ducks, tags, generics and the 
 
 duckc's representation:
 
-- Structs are `*Struct_S`; value semantics are emulated by copying at every assignment, argument and field read (`tests/run/references/copy_on_use.duck`).
+- Structs are `*Struct_S`; value semantics are emulated by copying at every assignment, argument and field read (`copy_on_use` in `tests/run/references.duck`).
 - Ducks (`{ name: String }`) are Go interfaces with `Getname()` and `GetPtrname()` methods, generated for every struct that could become a duck. Every duck field access is a dynamic call, also where the concrete type is known.
 - Names are mangled (`Struct_____int`, `Tag__none`, `field_0`), and those names leak: 12 run tests print Go values with `fmt.Println` or call `Getx()` inside `go { … }`, so their expected output (`&{hallo}`, `Struct_____int{x: 300}`) is a detail of duckc's code generator, not of the language.
 
@@ -27,7 +27,7 @@ Since ADR 0002, references are read-only and a value can only change through its
 | tuple `(A, B)` | `duckrt.Tuple2[A, B]{ Item0 A; Item1 B }`, a generic struct of the runtime |
 | duck `{ a: A }` as a value | generated struct per shape `Duck_a{ a A }`; a struct converts by copying the fields |
 | duck `&{ a: A }` | generated interface with getters, implemented by `*S` and `*Duck_…` (**not built yet**: converting `&S` to it is E9999) |
-| union, tag | `any` with one struct per tag name, `Tag_name{ Payload any }` (ADR 0001) |
+| union, tag | `any` with one struct per tag name, `Tag__name_payload{ Payload any }` or `Tag__name{}` (ADR 0001) |
 | `fn(A) -> B` | `func(A) B` |
 | generics | monomorphized; one Go declaration per instance |
 

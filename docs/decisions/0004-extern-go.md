@@ -14,7 +14,7 @@ The Go part of the std is also pasted into each generated `main.go`.
 **1. Declaration.** A function without a body, implemented in Go:
 
 ```duck
-// std/col/arrays.duck
+// std/col/col.duck
 extern go fn append_element<T>(elements: T[], element: T) -> T[];
 
 extend<T> T[] {

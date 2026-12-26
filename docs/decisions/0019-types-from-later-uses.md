@@ -28,7 +28,7 @@ for word in words {
 
 ## Consequences
 
-- A body with an open variable is checked again with what the round before showed, normally once (`typechecker/inference_variables.rs`); other bodies cost nothing.
+- A body with an open variable is checked again with what the round before showed, normally once (`typechecker/inference.rs`); other bodies cost nothing.
 - Joining rows forgets which values stood together. Code that needs `{ kind: .a, size: Int } | { kind: .b, name: String }` writes the type, as before.
 - Existing annotations stay valid.
 

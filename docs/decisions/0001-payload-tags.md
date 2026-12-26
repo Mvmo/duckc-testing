@@ -41,7 +41,7 @@ Typing rules:
 4. **Exhaustiveness** recurses into payload patterns and reports concrete missing cases (`.some(.none)`).
 5. **`expr?`** requires exactly one success variant, `.ok(_)` or `.some(_)`. The expression's type is that variant's payload. All other variants are returned unchanged and must be a subtype of the function's return type.
 
-Runtime representation in Go: one struct per tag name, `type Tag_some struct{ Payload any }` (`struct{}` without payload); unions are `any` and type switches. Because the payload is stored as `any`, subtyping (rule 3) and `?` (rule 5) need no conversion at runtime.
+Runtime representation in Go: one struct per tag name, `type Tag__some_payload struct{ Payload any }` (`type Tag__none struct{}` without payload); unions are `any` and type switches. Because the payload is stored as `any`, subtyping (rule 3) and `?` (rule 5) need no conversion at runtime.
 
 ## Evidence
 
