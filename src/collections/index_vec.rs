@@ -1,4 +1,4 @@
-//! Vectors with typed indices, so a `FileId` cannot index expressions.
+//! Vectors with typed indices: a `DefId` cannot index the vector of another ID type.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -49,6 +49,10 @@ impl<I: TypedIndex, T> IndexVec<I, T> {
         let new_id = I::from_index(self.raw.len());
         self.raw.push(value);
         new_id
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.raw.iter()
     }
 
     pub fn iter_enumerated(&self) -> impl Iterator<Item = (I, &T)> {

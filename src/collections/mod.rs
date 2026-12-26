@@ -1,4 +1,5 @@
-//! Containers that know nothing about Duck.
+//! Containers that know nothing about Duck:
+//! [`FxHashMap`] and [`FxHashSet`] with a fast hash, and [`IndexVec`], a vector indexed by an ID type.
 
 mod hash;
 #[macro_use]

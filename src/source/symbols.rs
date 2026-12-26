@@ -1,4 +1,4 @@
-//! Interned names.
+//! Interned names. Equal names have the same number, so comparing them is comparing two numbers.
 
 use crate::collections::FxHashMap;
 
@@ -27,6 +27,7 @@ known_symbols! {
     MAIN = "main",
     STD = "std",
     HTML = "Html",
+    /// `.none`, which is `null` in JSON (ADR 0018).
     NONE_TAG = "none",
     SELF = "self",
     SELF_TYPE = "Self",
@@ -44,6 +45,7 @@ known_symbols! {
     OK_TAG = "ok",
     ERR_TAG = "err",
     SOME_TAG = "some",
+    /// `.undefined`, a field that is absent from JSON (ADR 0017).
     UNDEFINED_TAG = "undefined",
     /// The prop with the markup between the start and end tag.
     CHILDREN = "children",
@@ -58,13 +60,22 @@ known_symbols! {
     REDIRECT_TAG = "redirect",
     /// The attribute `[auto(...)]`.
     AUTO = "auto",
-    HANDLE = "handle",
     PARAM = "param",
 }
 
+impl Symbol {
+    /// The text of one of the constants above, without the table.
+    pub(crate) fn known_text(self) -> &'static str {
+        match KNOWN_SYMBOLS.get(self.0 as usize) {
+            Some(text) => text,
+            None => bug!("{self:?} is not a known name"),
+        }
+    }
+}
+
 /// The interned names of a session.
-/// Each session starts with a copy of the standard library's table, so a long-running language server does not accumulate the names of
-/// every edit.
+/// Each session starts with a copy of the standard library's table.
+/// So a long-running language server does not accumulate the names of every edit.
 #[derive(Clone, Debug)]
 pub struct Symbols {
     texts: Vec<Box<str>>,
@@ -83,16 +94,6 @@ impl Default for Symbols {
         }
 
         symbols
-    }
-}
-
-impl Symbol {
-    /// The text of one of the constants above, without the table.
-    pub(crate) fn known_text(self) -> &'static str {
-        match KNOWN_SYMBOLS.get(self.0 as usize) {
-            Some(text) => text,
-            None => bug!("{self:?} is not a known name"),
-        }
     }
 }
 
