@@ -1,4 +1,4 @@
-//! All diagnostic codes. Each has a page in `docs/errors/E<number>.md`, which a test below checks.
+//! All diagnostic codes. Each has a section in `docs/errors.md`, which a test below checks.
 //!
 //! Ranges: E01xx syntax, E02xx types, E03xx mutability, E04xx names and modules, E99xx compiler limitations.
 
@@ -7,8 +7,9 @@ use std::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DiagnosticCode {
     number: u16,
+    /// The heading of its section in `docs/errors.md`.
     title: &'static str,
-    pub(super) is_lint: bool,
+    pub is_lint: bool,
 }
 
 impl DiagnosticCode {
@@ -26,7 +27,7 @@ impl fmt::Display for DiagnosticCode {
 }
 
 /// Defines a constant for each code and `ALL` with every one of them.
-/// `lint` marks codes for style warnings, see [`super::Diagnostic::is_lint`].
+/// `lint` marks codes for style warnings.
 macro_rules! diagnostic_codes {
     ($($name:ident = $number:literal, $title:literal $(, $lint:ident)?;)*) => {
         $(
@@ -57,7 +58,7 @@ diagnostic_codes! {
     FIELD_ACCESS_ON_NON_OBJECT = 205, "field access on a type without fields";
     INVALID_TYPE_INDEX = 206, "invalid type index";
     NON_EXHAUSTIVE_MATCH = 207, "non-exhaustive match";
-    INVALID_MAIN_SIGNATURE = 208, "invalid signature for `main`";
+    INVALID_MAIN_SIGNATURE = 208, "`main` is missing or has a wrong signature";
     ARGUMENT_COUNT = 209, "wrong number of arguments";
     MISSING_FIELD = 210, "missing struct field";
     NOT_SERIALIZABLE = 211, "type is not serializable";
@@ -89,6 +90,8 @@ diagnostic_codes! {
     OUTSIDE_OF_FUNCTION = 237, "`return` or `?` outside of a function";
     NOT_CALLABLE = 238, "something that is not a function is called";
     UNSET_VARIABLE = 239, "a variable that may not have a value yet";
+    GLOBAL_CYCLE = 240, "a global that needs its own value";
+    TUPLE_TOO_LONG = 241, "tuple with too many elements";
 
     ASSIGNMENT_TO_IMMUTABLE = 301, "assignment to an immutable binding";
     MUTABLE_ACCESS_REQUIRED = 302, "mutable access required";
@@ -123,7 +126,6 @@ mod tests {
     use super::*;
 
     use crate::collections::FxHashSet;
-    use std::path::Path;
 
     #[test]
     fn numbers_are_unique() {
@@ -143,15 +145,10 @@ mod tests {
 
     #[test]
     fn every_code_is_documented() {
-        let errors_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/errors");
-        let undocumented: Vec<String> = ALL
-            .iter()
-            .map(|code| code.to_string())
-            .filter(|rendered| !errors_dir.join(format!("{rendered}.md")).is_file())
-            .collect();
-        assert!(
-            undocumented.is_empty(),
-            "missing docs/errors pages: {undocumented:?}"
-        );
+        let text = include_str!("../../docs/errors.md");
+        let sections = text.lines().filter_map(|line| line.strip_prefix("## "));
+        let headings = sections.map(|heading| heading.trim_end_matches(" (warning)"));
+        let codes = ALL.iter().map(|code| format!("{code}: {}", code.title));
+        assert!(headings.eq(codes), "docs/errors.md has other sections");
     }
 }
