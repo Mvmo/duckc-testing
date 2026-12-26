@@ -1,21 +1,18 @@
-//! Recursive descent parser. Expressions use precedence climbing (see `expressions.rs`).
+//! Recursive descent: every rule of the grammar is a function that reads tokens and returns a node.
+//! [`items`] calls [`statements`], which call [`expressions`], and [`markup`]. This file has what they share.
 //!
 //! Errors never abort parsing. The parser reports a diagnostic, produces an `Error` node and skips to the next `;`, `}` or item keyword.
 
-mod expected;
+mod errors;
 mod expressions;
 mod items;
-mod literals;
 mod markup;
-mod patterns;
 mod statements;
-mod types;
 
-use self::expected::Expected;
-use crate::diagnostics::{Diagnostic, DiagnosticCode, Edit, Fix, Label, Severity, codes};
+use self::errors::{Expected, SyntaxError};
+use crate::diagnostics::Diagnostic;
 use crate::frontend::ast::{Ident, Module};
-use crate::frontend::lexer::Lexer;
-use crate::frontend::token::{Token, TokenKind};
+use crate::frontend::lexer::{Lexer, Token, TokenKind};
 use crate::source::{FileId, Span, Symbol, Symbols};
 
 #[derive(Debug)]
@@ -37,7 +34,7 @@ pub fn parse_module(source: &str, file: FileId, symbols: &mut Symbols) -> ParseR
     }
 }
 
-pub(crate) struct Parser<'src> {
+struct Parser<'src> {
     lexer: Lexer<'src>,
     symbols: &'src mut Symbols,
     current: Token,
@@ -158,30 +155,12 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Reports doc comments that no definition has taken. After a syntax error, they may belong to code that was skipped.
+    /// Doc comments that no definition has taken. After a syntax error, they may belong to code that was skipped.
     fn drop_pending_docs(&mut self) {
         let docs = std::mem::take(&mut self.pending_docs);
-        let Some(first) = docs.first().filter(|_| self.error_count == 0) else {
-            return;
-        };
-
-        let first_slashes = docs.iter().map(|doc| {
-            let start = doc.span.start as usize;
-            Edit::remove(self.span(start, start + 1))
-        });
-        let fix = Fix {
-            title: "Write it as a comment".to_string(),
-            edits: first_slashes.collect(),
-        };
-
-        self.report(
-            Diagnostic::warning(
-                codes::STRAY_DOC_COMMENT,
-                "this doc comment documents nothing",
-                Label::new(first.span, "no definition or field follows"),
-            )
-            .with_fix(fix),
-        );
+        if self.error_count == 0 {
+            self.warn_stray_docs(&docs);
+        }
     }
 
     /// Only whitespace and comments can be between two tokens.
@@ -237,7 +216,7 @@ impl<'src> Parser<'src> {
             return Some(token);
         }
 
-        self.error_expected(Expected::Token(kind));
+        self.report_expected(Expected::Token(kind));
         None
     }
 
@@ -294,11 +273,7 @@ impl<'src> Parser<'src> {
     fn enter(&mut self, span: Span) {
         self.depth += 1;
         if self.depth > MAX_DEPTH && !self.is_too_deep {
-            self.error_at(
-                codes::NESTED_TOO_DEEPLY,
-                span,
-                format!("this code is nested more than {MAX_DEPTH} levels deep"),
-            );
+            self.report_error(SyntaxError::TooDeep, span);
             self.give_up();
         }
     }
@@ -309,64 +284,13 @@ impl<'src> Parser<'src> {
         self.jump_to(self.lexer.end);
     }
 
-    fn report(&mut self, diagnostic: Diagnostic) {
-        if diagnostic.severity == Severity::Error {
-            self.error_count += 1;
-        }
-
-        self.push_diagnostic(diagnostic);
-    }
-
-    /// Reports a problem that does not affect the parse, such as a tag with empty parentheses.
-    /// Speculative parsing does not count it as an error.
-    fn report_recovered(&mut self, diagnostic: Diagnostic) {
-        self.push_diagnostic(diagnostic);
-    }
-
-    fn push_diagnostic(&mut self, diagnostic: Diagnostic) {
-        let offset = diagnostic.primary.span.start;
-        if self.last_error_offset == Some(offset) || self.is_too_deep {
-            return;
-        }
-
-        self.last_error_offset = Some(offset);
-        self.diagnostics.push(diagnostic);
-    }
-
-    fn error_expected(&mut self, expected: Expected) {
-        if std::mem::replace(&mut self.is_recovering, true) {
-            self.error_count += 1;
-            return;
-        }
-
-        let found = self.current;
-        let message = format!("expected {expected}, found {}", found.kind.describe());
-
-        let label = if found.kind == TokenKind::EndOfFile {
-            Label::new(found.span, format!("expected {expected}"))
-        } else {
-            Label::new(found.span, "unexpected here")
-        };
-
-        self.report(Diagnostic::error(codes::UNEXPECTED_TOKEN, message, label));
-    }
-
-    fn error_at(&mut self, code: DiagnosticCode, span: Span, message: impl Into<String>) {
-        let message = message.into();
-        self.report(Diagnostic::error(
-            code,
-            message.clone(),
-            Label::new(span, message),
-        ));
-    }
-
     fn expect_identifier(&mut self) -> Ident {
         if self.is_at(TokenKind::Identifier) {
             let token = self.advance();
             return self.ident_from(token);
         }
 
-        self.error_expected(Expected::Token(TokenKind::Identifier));
+        self.report_expected(Expected::Token(TokenKind::Identifier));
         self.missing_ident()
     }
 
@@ -377,11 +301,16 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Placeholder for a missing name, with an empty span.
+    /// The empty span after the last consumed token, for what is missing there.
+    fn missing_span(&self) -> Span {
+        self.span(self.previous_end, self.previous_end)
+    }
+
+    /// Placeholder for a missing name.
     fn missing_ident(&self) -> Ident {
         Ident {
             name: Symbol::EMPTY,
-            span: self.span(self.previous_end, self.previous_end),
+            span: self.missing_span(),
         }
     }
 
@@ -392,7 +321,7 @@ impl<'src> Parser<'src> {
             return self.ident_from(token);
         }
 
-        self.error_expected(expected);
+        self.report_expected(expected);
         self.missing_ident()
     }
 
@@ -401,7 +330,7 @@ impl<'src> Parser<'src> {
         token.kind == TokenKind::Identifier || TokenKind::keyword(self.text(token)).is_some()
     }
 
-    /// Skips the bracketed group at the current token.
+    /// Skips the current token, or the whole group if it is an opening bracket.
     fn skip_balanced(&mut self) {
         let mut depth = 0usize;
         loop {

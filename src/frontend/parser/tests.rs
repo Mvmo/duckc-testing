@@ -84,12 +84,7 @@ fn group(source: &str, expr: &Expr) -> String {
             operator,
             target,
             value,
-        } => format!(
-            "({} {} {})",
-            group(target),
-            operator.kind.symbol(),
-            group(value)
-        ),
+        } => format!("({} {} {})", group(target), operator.symbol(), group(value)),
         ExprKind::Pipe { value, call } => format!("({} -> {})", group(value), group(call)),
         ExprKind::Cast { value, type_expr } => {
             format!("({} as {})", group(value), text(type_expr.span))
@@ -499,13 +494,13 @@ fn markup_in_functions_becomes_a_tree() {
     let mut elements = Vec::new();
     struct CollectElements<'names>(&'names mut Vec<String>, &'names Symbols);
 
-    impl crate::frontend::ast::visit::Visitor for CollectElements<'_> {
+    impl crate::frontend::visitor::Visitor for CollectElements<'_> {
         fn visit_expr(&mut self, expr: &Expr) {
             if let ExprKind::Markup(node) = &expr.kind {
                 collect(node, self.0, self.1);
             }
 
-            crate::frontend::ast::visit::walk_expr(self, expr);
+            crate::frontend::visitor::walk_expr(self, expr);
         }
     }
 
@@ -534,7 +529,7 @@ fn markup_in_functions_becomes_a_tree() {
         }
     }
 
-    crate::frontend::ast::visit::walk_block(
+    crate::frontend::visitor::walk_block(
         &mut CollectElements(&mut elements, &symbols),
         function.body.as_ref().unwrap(),
     );

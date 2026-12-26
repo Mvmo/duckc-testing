@@ -1,27 +1,11 @@
-use super::expected::Expected;
-use super::{BraceAfterName, Parser};
-use crate::diagnostics::codes::{INVALID_LITERAL, UNEXPECTED_TOKEN};
-use crate::diagnostics::{Diagnostic, Edit, Fix, Label};
-use crate::frontend::ast::*;
-use crate::frontend::raw_block::RawBlockKind;
-use crate::frontend::token::TokenKind;
-use crate::source::{Span, Symbol};
+//! Expressions, from the operators with the lowest precedence down to the simplest values.
 
-/// Precedence of infix operators, from loosest to tightest. See docs/grammar.md.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Precedence {
-    Or,
-    And,
-    Equality,
-    Comparison,
-    Range,
-    /// `+` and `-`, and as in Go also `|` and `^`.
-    Additive,
-    /// `*`, `/` and `%`, and as in Go also `&`, `<<` and `>>`.
-    Multiplicative,
-    /// `->` and `as`, so `a -> f() as Int -> g()` reads from left to right.
-    Pipe,
-}
+use super::errors::{Expected, SyntaxError};
+use super::{BraceAfterName, Parser};
+use crate::diagnostics::Severity;
+use crate::frontend::ast::*;
+use crate::frontend::lexer::{Lexer, RawBlockKind, Token, TokenKind, escape_len};
+use crate::source::{Span, Symbol};
 
 #[derive(Clone, Copy, Debug)]
 enum Infix {
@@ -32,13 +16,21 @@ enum Infix {
 
 impl Parser<'_> {
     pub(super) fn parse_expr(&mut self) -> Expr {
-        let target = self.parse_binary(Precedence::Or);
-        let Some(kind) = assign_operator(self.current.kind) else {
-            return target;
+        let target = self.parse_binary(None);
+        let binary = match self.current.kind {
+            TokenKind::Equals => None,
+            TokenKind::PlusEquals => Some(BinaryOperatorKind::Add),
+            TokenKind::MinusEquals => Some(BinaryOperatorKind::Subtract),
+            TokenKind::StarEquals => Some(BinaryOperatorKind::Multiply),
+            TokenKind::SlashEquals => Some(BinaryOperatorKind::Divide),
+            TokenKind::PercentEquals => Some(BinaryOperatorKind::Remainder),
+            TokenKind::ShiftLeftEquals => Some(BinaryOperatorKind::ShiftLeft),
+            TokenKind::ShiftRightEquals => Some(BinaryOperatorKind::ShiftRight),
+            _ => return target,
         };
 
         let operator = AssignOperator {
-            kind,
+            binary,
             span: self.advance().span,
         };
 
@@ -78,20 +70,27 @@ impl Parser<'_> {
         result
     }
 
-    fn parse_binary(&mut self, minimum: Precedence) -> Expr {
+    /// Parses the operators that bind more tightly than `outer`, the one to the left. That makes operators left-associative.
+    fn parse_binary(&mut self, outer: Option<Precedence>) -> Expr {
         let left = self.parse_prefix();
-        self.parse_binary_rest(left, minimum)
+        self.parse_binary_rest(left, outer)
     }
 
-    /// Continues with the operators after `left`.
-    pub(super) fn parse_rest_of_expr(&mut self, left: Expr) -> Expr {
-        self.parse_binary_rest(left, Precedence::Or)
+    /// Continues after `atom` with calls, fields and operators.
+    pub(super) fn parse_rest_of_expr(&mut self, atom: Expr) -> Expr {
+        let left = self.parse_postfix(atom);
+        self.parse_binary_rest(left, None)
     }
 
-    fn parse_binary_rest(&mut self, mut left: Expr, minimum: Precedence) -> Expr {
+    fn parse_binary_rest(&mut self, mut left: Expr, outer: Option<Precedence>) -> Expr {
         let outer_depth = self.depth;
-        while let Some((infix, precedence, token_count)) = self.current_infix() {
-            if precedence < minimum {
+        while let Some((infix, token_count)) = self.current_infix() {
+            let precedence = match infix {
+                Infix::Binary(kind) => kind.precedence(),
+                Infix::Cast | Infix::Pipe => Precedence::Pipe,
+            };
+
+            if Some(precedence) <= outer {
                 break;
             }
 
@@ -130,11 +129,7 @@ impl Parser<'_> {
                     }
 
                     if !matches!(call.kind, ExprKind::Call { .. } | ExprKind::Error) {
-                        self.error_at(
-                            UNEXPECTED_TOKEN,
-                            call.span,
-                            "expected a function call after `->`",
-                        );
+                        self.report_error(SyntaxError::CallAfterPipe, call.span);
                     }
 
                     let start = left.span;
@@ -156,7 +151,7 @@ impl Parser<'_> {
                     pipe
                 }
                 Infix::Binary(kind) => {
-                    let right = self.parse_binary(next_precedence(precedence));
+                    let right = self.parse_binary(Some(precedence));
                     Expr {
                         span: left.span.cover(right.span),
                         kind: ExprKind::Binary {
@@ -176,67 +171,47 @@ impl Parser<'_> {
         left
     }
 
-    fn at_range(&self) -> bool {
+    /// Whether the same token follows directly, as in `<<`, `>>` and `..`, which are two tokens each.
+    fn is_doubled(&self) -> bool {
         let next = self.peek(1);
-        self.is_at(TokenKind::Dot)
-            && next.kind == TokenKind::Dot
-            && next.span.start == self.current.span.end
+        next.kind == self.current.kind && next.span.start == self.current.span.end
     }
 
-    /// The infix operator at the current token with its precedence and token count. `<<`, `>>` and `..` are two adjacent tokens each.
-    fn current_infix(&self) -> Option<(Infix, Precedence, usize)> {
+    /// The infix operator at the current token with its token count.
+    fn current_infix(&self) -> Option<(Infix, usize)> {
         use BinaryOperatorKind as Operator;
 
-        let adjacent_twin = |kind: TokenKind| {
-            let next = self.peek(1);
-            next.kind == kind && next.span.start == self.current.span.end
-        };
-
-        let twin = match self.current.kind {
-            TokenKind::Less => Some((Operator::ShiftLeft, Precedence::Multiplicative)),
-            TokenKind::Greater => Some((Operator::ShiftRight, Precedence::Multiplicative)),
-            TokenKind::Dot => Some((Operator::Range, Precedence::Range)),
-            _ => None,
-        };
-
-        if let Some((operator, precedence)) = twin
-            && adjacent_twin(self.current.kind)
-        {
-            return Some((Infix::Binary(operator), precedence, 2));
-        }
-
-        let (infix, precedence) = match self.current.kind {
-            TokenKind::As => (Infix::Cast, Precedence::Pipe),
-            TokenKind::Or => (Infix::Binary(Operator::Or), Precedence::Or),
-            TokenKind::And => (Infix::Binary(Operator::And), Precedence::And),
-            TokenKind::EqualsEquals => (Infix::Binary(Operator::Equal), Precedence::Equality),
-            TokenKind::BangEquals => (Infix::Binary(Operator::NotEqual), Precedence::Equality),
-            TokenKind::Less => (Infix::Binary(Operator::Less), Precedence::Comparison),
-            TokenKind::LessEquals => (Infix::Binary(Operator::LessEqual), Precedence::Comparison),
-            TokenKind::Greater => (Infix::Binary(Operator::Greater), Precedence::Comparison),
-            TokenKind::GreaterEquals => (
-                Infix::Binary(Operator::GreaterEqual),
-                Precedence::Comparison,
-            ),
-            TokenKind::Plus => (Infix::Binary(Operator::Add), Precedence::Additive),
-            TokenKind::Minus => (Infix::Binary(Operator::Subtract), Precedence::Additive),
-            TokenKind::Star => (
-                Infix::Binary(Operator::Multiply),
-                Precedence::Multiplicative,
-            ),
-            TokenKind::Slash => (Infix::Binary(Operator::Divide), Precedence::Multiplicative),
-            TokenKind::Percent => (
-                Infix::Binary(Operator::Remainder),
-                Precedence::Multiplicative,
-            ),
-            TokenKind::Ampersand => (Infix::Binary(Operator::BitAnd), Precedence::Multiplicative),
-            TokenKind::Pipe => (Infix::Binary(Operator::BitOr), Precedence::Additive),
-            TokenKind::Caret => (Infix::Binary(Operator::BitXor), Precedence::Additive),
-            TokenKind::ThinArrow => (Infix::Pipe, Precedence::Pipe),
+        let operator = match self.current.kind {
+            TokenKind::As => return Some((Infix::Cast, 1)),
+            TokenKind::ThinArrow => return Some((Infix::Pipe, 1)),
+            TokenKind::Or => Operator::Or,
+            TokenKind::And => Operator::And,
+            TokenKind::EqualsEquals => Operator::Equal,
+            TokenKind::BangEquals => Operator::NotEqual,
+            TokenKind::Less if self.is_doubled() => Operator::ShiftLeft,
+            TokenKind::Less => Operator::Less,
+            TokenKind::LessEquals => Operator::LessEqual,
+            TokenKind::Greater if self.is_doubled() => Operator::ShiftRight,
+            TokenKind::Greater => Operator::Greater,
+            TokenKind::GreaterEquals => Operator::GreaterEqual,
+            TokenKind::Dot if self.is_doubled() => Operator::Range,
+            TokenKind::Plus => Operator::Add,
+            TokenKind::Minus => Operator::Subtract,
+            TokenKind::Star => Operator::Multiply,
+            TokenKind::Slash => Operator::Divide,
+            TokenKind::Percent => Operator::Remainder,
+            TokenKind::Ampersand => Operator::BitAnd,
+            TokenKind::Pipe => Operator::BitOr,
+            TokenKind::Caret => Operator::BitXor,
             _ => return None,
         };
 
-        Some((infix, precedence, 1))
+        let is_doubled = matches!(
+            operator,
+            Operator::ShiftLeft | Operator::ShiftRight | Operator::Range
+        );
+
+        Some((Infix::Binary(operator), if is_doubled { 2 } else { 1 }))
     }
 
     pub(super) fn parse_prefix(&mut self) -> Expr {
@@ -270,7 +245,7 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_postfix(&mut self, mut expr: Expr) -> Expr {
+    fn parse_postfix(&mut self, mut expr: Expr) -> Expr {
         let outer_depth = self.depth;
         loop {
             let start = expr.span;
@@ -279,6 +254,15 @@ impl Parser<'_> {
             let kind = match self.current.kind {
                 TokenKind::OpenParen => {
                     let arguments = self.parse_arguments();
+
+                    // `(name)(value)` is `name(value)`. Around a lambda, the parentheses are needed.
+                    if let ExprKind::Path(path) = &expr.without_parentheses().kind {
+                        expr = Expr {
+                            span: path.span,
+                            kind: ExprKind::Path(path.clone()),
+                        };
+                    }
+
                     ExprKind::Call {
                         callee: Box::new(expr),
                         type_arguments: Vec::new(),
@@ -295,7 +279,7 @@ impl Parser<'_> {
                         index: Box::new(index),
                     }
                 }
-                TokenKind::Dot if !self.at_range() => {
+                TokenKind::Dot if !self.is_doubled() => {
                     self.advance();
 
                     let field = if self.is_at(TokenKind::Int) {
@@ -414,7 +398,13 @@ impl Parser<'_> {
 
                 ExprKind::Tag { name, payload }
             }
-            TokenKind::OpenParen => self.parse_parenthesized_or_tuple(),
+            TokenKind::OpenParen => self.nested(|parser| {
+                parser.parse_parenthesized_or_tuple(
+                    Self::parse_expr,
+                    ExprKind::Parenthesized,
+                    ExprKind::Tuple,
+                )
+            }),
             TokenKind::OpenBracket => {
                 self.advance();
 
@@ -443,9 +433,8 @@ impl Parser<'_> {
             TokenKind::Match => ExprKind::Match(Box::new(self.parse_match())),
             TokenKind::Return => {
                 self.advance();
-                let value = self
-                    .at_expression_start()
-                    .then(|| Box::new(self.parse_expr()));
+                let has_value = !self.at_closing_token() && !self.is_at(TokenKind::FatArrow);
+                let value = has_value.then(|| Box::new(self.parse_expr()));
                 ExprKind::Return(value)
             }
             TokenKind::Break => {
@@ -471,7 +460,7 @@ impl Parser<'_> {
             // No prefix operator starts with `<`, so this is markup.
             TokenKind::Less => ExprKind::Markup(Box::new(self.parse_markup())),
             _ => {
-                self.error_expected(Expected::Expression);
+                self.report_expected(Expected::Expression);
 
                 if !self.at_closing_token() {
                     self.advance();
@@ -501,10 +490,6 @@ impl Parser<'_> {
         )
     }
 
-    pub(super) fn at_expression_start(&self) -> bool {
-        !self.at_closing_token() && !matches!(self.current.kind, TokenKind::FatArrow)
-    }
-
     /// `1`, or `1.5`, which is three adjacent tokens.
     fn parse_number(&mut self) -> Expr {
         let integer = self.advance();
@@ -528,11 +513,7 @@ impl Parser<'_> {
             .replace('_', "")
             .parse::<f64>()
             .unwrap_or_else(|_| {
-                self.error_at(
-                    INVALID_LITERAL,
-                    span,
-                    "this is not a number; write digits, with `_` only between them",
-                );
+                self.report_error(SyntaxError::InvalidNumber, span);
 
                 0.0
             });
@@ -568,7 +549,7 @@ impl Parser<'_> {
 
     /// Whether `{ field: ... }` in the head of an `if`, `while` or `for` is a struct literal.
     /// It is one if the rest of the head or the block follows.
-    /// Otherwise it is the block, as in `if flag { name: 0 }`, which completion produces (`lsp::query::complete`).
+    /// Otherwise it is the block, as in `if flag { name: 0 }`, which completion produces (`lsp::query::completion`).
     fn is_struct_literal_in_head(&self) -> bool {
         let mut lexer = self.lexer.clone();
         let mut depth = 1;
@@ -588,22 +569,6 @@ impl Parser<'_> {
             next,
             TokenKind::CloseBrace | TokenKind::Semicolon | TokenKind::EndOfFile
         )
-    }
-
-    /// `for item in List { items } { ... }`: the first `{` would open the block.
-    fn report_bare_struct_literal(&mut self, literal: Span) {
-        let mut fix = Fix::new("Put it into parentheses", Edit::insert_before(literal, "("));
-        let end = Span::empty_at(literal.file, literal.end);
-        fix.edits.push(Edit::insert_before(end, ")"));
-
-        self.report_recovered(
-            Diagnostic::error(
-                UNEXPECTED_TOKEN,
-                "a struct literal in front of a block needs parentheses",
-                Label::new(literal, "write `(...)` around it"),
-            )
-            .with_fix(fix),
-        );
     }
 
     /// `Name {}` or `Name { field: ... }`.
@@ -645,11 +610,8 @@ impl Parser<'_> {
                     parser.parse_expr()
                 } else {
                     if is_keyword && name.name != Symbol::EMPTY {
-                        let keyword = parser.symbols.text(name.name);
-                        let message = format!(
-                            "`{keyword}` needs a value: no variable can have this name, because it is a keyword"
-                        );
-                        parser.error_at(UNEXPECTED_TOKEN, name.span, message);
+                        let keyword = parser.symbols.text(name.name).to_string();
+                        parser.report_error(SyntaxError::KeywordWithoutValue(keyword), name.span);
                     }
 
                     Expr {
@@ -734,51 +696,32 @@ impl Parser<'_> {
         Some(Box::new(tuple(elements, self.span_from(start))))
     }
 
-    /// `.done()` with nothing in `parens`. After a block it was meant as a method call.
-    fn report_empty_payload(&mut self, name: &Ident, parens: Span, is_after_block: bool) {
-        let label = Label::new(parens, "no value in here");
-
-        let message = format!(
-            "the tag `.{}` has parentheses without a value",
-            self.symbols.text(name.name)
-        );
-
-        let mut diagnostic = Diagnostic::error(UNEXPECTED_TOKEN, message, label);
-        diagnostic = if is_after_block {
-            diagnostic.with_help(format!(
-                "to call a method on the block before it, put that into parentheses: `({{ ... }}).{}()`",
-                self.symbols.text(name.name)
-            ))
-        } else {
-            let title = "Remove the parentheses";
-            diagnostic.with_fix(Fix::new(title, Edit::remove(parens)))
-        };
-
-        self.report_recovered(diagnostic);
-    }
-
-    fn parse_parenthesized_or_tuple(&mut self) -> ExprKind {
+    /// `(a)` is `a` in parentheses. `()`, `(a,)` and `(a, b)` are tuples.
+    pub(super) fn parse_parenthesized_or_tuple<T, K>(
+        &mut self,
+        mut parse: impl FnMut(&mut Self) -> T,
+        parenthesized: impl FnOnce(Box<T>) -> K,
+        tuple: impl FnOnce(Vec<T>) -> K,
+    ) -> K {
         self.advance();
 
-        self.nested(|parser| {
-            if parser.eat(TokenKind::CloseParen).is_some() {
-                return ExprKind::Tuple(Vec::new());
-            }
+        if self.eat(TokenKind::CloseParen).is_some() {
+            return tuple(Vec::new());
+        }
 
-            let first = parser.parse_expr();
-            if parser.eat(TokenKind::CloseParen).is_some() {
-                return ExprKind::Parenthesized(Box::new(first));
-            }
+        let first = parse(self);
+        if self.eat(TokenKind::CloseParen).is_some() {
+            return parenthesized(Box::new(first));
+        }
 
-            let mut elements = vec![first];
-            if parser.eat(TokenKind::Comma).is_some() {
-                elements.extend(parser.parse_list(TokenKind::CloseParen, Self::parse_expr));
-            } else {
-                parser.expect(TokenKind::CloseParen);
-            }
+        let mut elements = vec![first];
+        if self.eat(TokenKind::Comma).is_some() {
+            elements.extend(self.parse_list(TokenKind::CloseParen, parse));
+        } else {
+            self.expect(TokenKind::CloseParen);
+        }
 
-            ExprKind::Tuple(elements)
-        })
+        tuple(elements)
     }
 
     fn parse_lambda(&mut self) -> Lambda {
@@ -806,32 +749,252 @@ impl Parser<'_> {
     }
 }
 
-fn assign_operator(kind: TokenKind) -> Option<AssignOperatorKind> {
-    let operator = match kind {
-        TokenKind::Equals => AssignOperatorKind::Assign,
-        TokenKind::PlusEquals => AssignOperatorKind::Add,
-        TokenKind::MinusEquals => AssignOperatorKind::Subtract,
-        TokenKind::StarEquals => AssignOperatorKind::Multiply,
-        TokenKind::SlashEquals => AssignOperatorKind::Divide,
-        TokenKind::PercentEquals => AssignOperatorKind::Remainder,
-        TokenKind::ShiftLeftEquals => AssignOperatorKind::ShiftLeft,
-        TokenKind::ShiftRightEquals => AssignOperatorKind::ShiftRight,
-        _ => return None,
-    };
+// Values of literal tokens: escapes, integer ranges and the interpolations of format strings
 
-    Some(operator)
-}
+impl<'src> Parser<'src> {
+    /// `255`, `1_000`, `0xff` or `0b1010`.
+    fn int_value(&mut self, token: Token) -> u64 {
+        let text = self.text(token);
+        let (digits, radix) = match text.get(..2) {
+            Some("0x") => (&text[2..], 16),
+            Some("0b") => (&text[2..], 2),
+            Some("0o") => (&text[2..], 8),
+            _ => (text, 10),
+        };
 
-/// The minimum precedence of the right operand, which makes operators left-associative.
-/// Never called for `Pipe`: the right side is a single call or a type, and `parse_binary_rest` chains `a -> f() -> g()`.
-fn next_precedence(precedence: Precedence) -> Precedence {
-    match precedence {
-        Precedence::Or => Precedence::And,
-        Precedence::And => Precedence::Equality,
-        Precedence::Equality => Precedence::Comparison,
-        Precedence::Comparison => Precedence::Range,
-        Precedence::Range => Precedence::Additive,
-        Precedence::Additive => Precedence::Multiplicative,
-        Precedence::Multiplicative | Precedence::Pipe => Precedence::Pipe,
+        let is_well_placed =
+            !digits.starts_with('_') && !digits.ends_with('_') && !digits.contains("__");
+        let cleaned = digits.replace('_', "");
+        let all_digits = !cleaned.is_empty() && cleaned.chars().all(|digit| digit.is_digit(radix));
+        if !is_well_placed || !all_digits {
+            self.report_error(SyntaxError::InvalidInteger, token.span);
+
+            return 0;
+        }
+
+        u64::from_str_radix(&cleaned, radix).unwrap_or_else(|_| {
+            self.report_error(SyntaxError::IntegerTooLarge, token.span);
+
+            0
+        })
+    }
+
+    pub(super) fn string_value(&mut self, token: Token) -> String {
+        let terminated = matches!(token.kind, TokenKind::String { terminated: true });
+        let (content, start) = self.literal_content(token, 1, terminated, "string");
+        self.unescape(content, start)
+    }
+
+    fn char_value(&mut self, token: Token) -> char {
+        let terminated = matches!(token.kind, TokenKind::Char { terminated: true });
+        let (content, content_start) =
+            self.literal_content(token, 1, terminated, "character literal");
+        let value = self.unescape(content, content_start);
+        let mut characters = value.chars();
+        if let (Some(character), None) = (characters.next(), characters.next()) {
+            return character;
+        }
+
+        if terminated {
+            self.report_long_character(token.span, content, value.chars().count());
+        }
+
+        '\0'
+    }
+
+    /// The text between the quotes and its offset. Reports an unterminated literal.
+    fn literal_content(
+        &mut self,
+        token: Token,
+        prefix_length: usize,
+        terminated: bool,
+        what: &'static str,
+    ) -> (&'src str, usize) {
+        let start = token.span.start as usize + prefix_length;
+        let end = token.span.end as usize - usize::from(terminated);
+
+        if !terminated {
+            let opening = self.span(token.span.start as usize, start);
+            self.report_error(SyntaxError::Unterminated(what), opening);
+        }
+
+        (&self.lexer.source[start..end.max(start)], start)
+    }
+
+    /// Resolves escapes in `raw`, which starts at byte `raw_start` of the file.
+    fn unescape(&mut self, raw: &str, raw_start: usize) -> String {
+        let mut value = String::with_capacity(raw.len());
+        let mut characters = raw.char_indices();
+        while let Some((index, character)) = characters.next() {
+            if character != '\\' {
+                value.push(character);
+                continue;
+            }
+
+            let Some((_, escaped)) = characters.next() else {
+                break;
+            };
+
+            let resolved = match escaped {
+                '0' => '\0',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '\\' | '"' | '\'' | '{' | '}' => escaped,
+                'u' => {
+                    let start = raw_start + index;
+                    let number = raw[index + 2..]
+                        .strip_prefix('{')
+                        .and_then(|rest| rest.split_once('}'))
+                        .filter(|(digits, _)| !digits.is_empty());
+                    let Some((digits, _)) = number else {
+                        self.report_error(
+                            SyntaxError::InvalidUnicodeEscape,
+                            self.span(start, start + 2),
+                        );
+
+                        continue;
+                    };
+
+                    let len = "\\u{}".len() + digits.len();
+                    while characters.offset() < index + len && characters.next().is_some() {}
+
+                    let is_hexadecimal = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+                    let code = u32::from_str_radix(digits, 16).ok();
+                    match code.filter(|_| is_hexadecimal).and_then(char::from_u32) {
+                        Some(character) => character,
+                        None => {
+                            self.report_error(
+                                SyntaxError::NoSuchCharacter(digits.to_string()),
+                                self.span(start, start + len),
+                            );
+
+                            char::REPLACEMENT_CHARACTER
+                        }
+                    }
+                }
+                _ => {
+                    let start = raw_start + index;
+                    let span = self.span(start, start + 1 + escaped.len_utf8());
+                    self.report_error(SyntaxError::UnknownEscape(escaped), span);
+
+                    escaped
+                }
+            };
+
+            value.push(resolved);
+        }
+
+        value
+    }
+
+    fn format_string_parts(&mut self, token: Token) -> Vec<FormatPart> {
+        let terminated = matches!(token.kind, TokenKind::FormatString { terminated: true });
+        let (content, content_start) = self.literal_content(token, 2, terminated, "format string");
+        let diagnostics_before = self.diagnostics.len();
+        let content_end = content_start + content.len();
+        let mut parts = Vec::new();
+        let mut text_start = content_start;
+        let mut position = content_start;
+        while position < content_end {
+            match self.lexer.source.as_bytes()[position] {
+                b'\\' => position += escape_len(&self.lexer.source[position..content_end]),
+                b'{' => {
+                    self.push_format_text(&mut parts, text_start, position);
+                    let (expr, after) = self.parse_interpolation(position, content_end);
+                    parts.push(FormatPart::Expr(expr));
+                    position = after;
+                    text_start = after;
+                }
+                _ => position += 1,
+            }
+        }
+
+        self.push_format_text(
+            &mut parts,
+            text_start,
+            content_end.min(position.max(text_start)),
+        );
+
+        if !terminated {
+            // The literal is already reported, so errors inside its interpolations are noise.
+            self.diagnostics.truncate(diagnostics_before);
+        }
+
+        parts
+    }
+
+    fn push_format_text(&mut self, parts: &mut Vec<FormatPart>, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+
+        let raw = &self.lexer.source[start..end];
+        let text = self.unescape(raw, start);
+        parts.push(FormatPart::Text {
+            text,
+            span: self.span(start, end),
+        });
+    }
+
+    /// Parses `{ expr }`, whose `{` is at `open`, in a format string or in markup that ends at `limit`.
+    /// Returns the expression and the offset after the `}`.
+    pub(super) fn parse_interpolation(&mut self, open: usize, limit: usize) -> (Expr, usize) {
+        let lexer = Lexer::with_range(self.lexer.source, self.lexer.file, open + 1, limit);
+        let mut inner = Parser::new(lexer, &mut *self.symbols);
+        inner.depth = self.depth;
+        inner.open_elements = std::mem::take(&mut self.open_elements);
+
+        let expr = if inner.is_at(TokenKind::CloseBrace) {
+            let span = inner.span(open + 1, inner.current.span.start as usize);
+            inner.report_error(SyntaxError::EmptyInterpolation, span);
+
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            inner.parse_expr()
+        };
+
+        if !inner.is_at(TokenKind::CloseBrace) {
+            inner.report_expected(Expected::Token(TokenKind::CloseBrace));
+        }
+
+        let close = inner.is_at(TokenKind::CloseBrace).then_some(inner.current);
+        let is_too_deep = inner.is_too_deep;
+        let mut diagnostics = inner.diagnostics;
+        self.open_elements = inner.open_elements;
+
+        let after = match close {
+            Some(close) => close.span.end as usize,
+            None if is_too_deep => limit,
+            None => {
+                // The parser got lost, so only its first error is reliable.
+                let first_error = diagnostics
+                    .iter()
+                    .position(|diagnostic| diagnostic.severity == Severity::Error);
+                diagnostics.truncate(first_error.map_or(0, |index| index + 1));
+
+                let after = self.lexer.find_closing_brace(open, limit);
+                if after.is_none() {
+                    diagnostics.clear();
+                    let span = self.span(open, open + 1);
+                    self.report_error(SyntaxError::Unterminated("`{`"), span);
+                }
+
+                after.unwrap_or(limit)
+            }
+        };
+
+        for diagnostic in diagnostics {
+            self.report(diagnostic);
+        }
+
+        if is_too_deep {
+            self.give_up();
+        }
+
+        (expr, after)
     }
 }

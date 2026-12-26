@@ -1,9 +1,9 @@
+//! Items: what stands at the top level of a file or in a `struct` or `extend` block.
+
 use super::Parser;
-use super::expected::Expected;
-use crate::diagnostics::codes::{self, UNTERMINATED};
+use super::errors::{Expected, SyntaxError};
 use crate::frontend::ast::*;
-use crate::frontend::raw_block::{RawBlockKind, find_block_end};
-use crate::frontend::token::{Token, TokenKind};
+use crate::frontend::lexer::{RawBlockKind, Token, TokenKind, find_block_end};
 
 impl Parser<'_> {
     /// Parses items up to `terminator`: the end of the file, or `}` of an inline module.
@@ -15,7 +15,9 @@ impl Parser<'_> {
             items.push(self.parse_item());
 
             if self.is_recovering && !self.is_at(terminator) {
-                self.recover_to_item_start();
+                while !self.at_item_start() && !self.is_at(TokenKind::CloseBrace) {
+                    self.skip_balanced();
+                }
             }
 
             if self.current.span.start == before && !self.is_at(TokenKind::EndOfFile) {
@@ -51,11 +53,7 @@ impl Parser<'_> {
                 TokenKind::Use | TokenKind::Extend | TokenKind::Test | TokenKind::Go
             )
         {
-            self.error_at(
-                codes::UNEXPECTED_TOKEN,
-                private,
-                "only definitions with a name can be `private`; remove it here",
-            );
+            self.report_error(SyntaxError::PrivateWithoutName, private);
         }
 
         let kind = match self.current.kind {
@@ -73,7 +71,7 @@ impl Parser<'_> {
             TokenKind::Let | TokenKind::Const => ItemKind::Global(self.parse_global()),
             TokenKind::Module => ItemKind::Module(self.parse_module_item()),
             _ => {
-                self.error_expected(Expected::Item);
+                self.report_expected(Expected::Item);
                 self.advance();
                 ItemKind::Error
             }
@@ -137,19 +135,6 @@ impl Parser<'_> {
             )
     }
 
-    fn recover_to_item_start(&mut self) {
-        while !self.at_item_start() && !self.is_at(TokenKind::CloseBrace) {
-            match self.current.kind {
-                TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket => {
-                    self.skip_balanced();
-                }
-                _ => {
-                    self.advance();
-                }
-            }
-        }
-    }
-
     fn parse_use(&mut self) -> ItemKind {
         let start = self.advance().span;
         if self.eat(TokenKind::Go).is_some() {
@@ -164,25 +149,17 @@ impl Parser<'_> {
             });
         }
 
-        let path_start = self.current.span;
-        let is_rooted = self.eat(TokenKind::ColonColon).is_some();
-        let mut segments = vec![self.expect_identifier()];
+        let mut path = self.parse_path();
         let mut group = None;
-        while self.eat(TokenKind::ColonColon).is_some() {
-            if self.is_at(TokenKind::OpenBrace) {
-                self.advance();
+        if self.eat(TokenKind::ColonColon).is_some() {
+            if self.eat(TokenKind::OpenBrace).is_some() {
                 group = Some(self.parse_list(TokenKind::CloseBrace, Self::expect_identifier));
-                break;
+            } else {
+                path.segments.push(self.expect_identifier());
             }
 
-            segments.push(self.expect_identifier());
+            path.span = self.span_from(path.span);
         }
-
-        let path = Path {
-            is_rooted,
-            segments,
-            span: self.span_from(path_start),
-        };
 
         self.expect(TokenKind::Semicolon);
 
@@ -193,7 +170,7 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn parse_string_literal(&mut self) -> StringLiteral {
+    fn parse_string_literal(&mut self) -> StringLiteral {
         if let TokenKind::String { .. } = self.current.kind {
             let token = self.advance();
             let value = self.string_value(token);
@@ -203,11 +180,11 @@ impl Parser<'_> {
             };
         }
 
-        self.error_expected(Expected::Text);
+        self.report_expected(Expected::Text);
 
         StringLiteral {
             value: String::new(),
-            span: self.span(self.previous_end, self.previous_end),
+            span: self.missing_span(),
         }
     }
 
@@ -291,11 +268,6 @@ impl Parser<'_> {
         })
     }
 
-    /// `{ name: Type, ... }`, shared by structs and duck types.
-    pub(super) fn parse_field_decls(&mut self) -> Vec<FieldDecl> {
-        self.parse_fields(false)
-    }
-
     fn parse_fields(&mut self, with_rules: bool) -> Vec<FieldDecl> {
         let mut fields = Vec::new();
         if self.expect(TokenKind::OpenBrace).is_none() {
@@ -308,7 +280,10 @@ impl Parser<'_> {
             self.expect(TokenKind::Colon);
 
             let (type_expr, rules) = if with_rules {
-                self.parse_type_with_rules()
+                // The rules follow the type, before `| .none`.
+                let first = self.parse_intersection_type();
+                let rules = self.parse_field_rules();
+                (self.parse_union_after(first), rules)
             } else {
                 (self.parse_type(), Vec::new())
             };
@@ -334,7 +309,7 @@ impl Parser<'_> {
     }
 
     /// `min: 2, max: 40` in parentheses.
-    pub(super) fn parse_field_rules(&mut self) -> Vec<FieldRule> {
+    fn parse_field_rules(&mut self) -> Vec<FieldRule> {
         if self.eat(TokenKind::OpenParen).is_none() {
             return Vec::new();
         }
@@ -354,14 +329,7 @@ impl Parser<'_> {
     /// Skips past the `}` that closes the current group.
     fn recover_to_close_brace(&mut self) {
         while !self.is_at(TokenKind::CloseBrace) && !self.is_at(TokenKind::EndOfFile) {
-            if matches!(
-                self.current.kind,
-                TokenKind::OpenBrace | TokenKind::OpenParen | TokenKind::OpenBracket
-            ) {
-                self.skip_balanced();
-            } else {
-                self.advance();
-            }
+            self.skip_balanced();
         }
 
         self.eat(TokenKind::CloseBrace);
@@ -380,7 +348,7 @@ impl Parser<'_> {
             let static_keyword = self.eat(TokenKind::Static).map(|token| token.span);
 
             if !self.is_at(TokenKind::Fn) {
-                self.error_expected(Expected::Method);
+                self.report_expected(Expected::Method);
                 self.recover_to_close_brace();
                 return methods;
             }
@@ -409,9 +377,7 @@ impl Parser<'_> {
 
     /// `extern go fn name<T>(params) -> R;` (ADR 0004).
     fn parse_extern_function(&mut self) -> Function {
-        let start = self
-            .expect(TokenKind::Extern)
-            .map_or(self.current.span, |token| token.span);
+        let start = self.advance().span;
         self.expect(TokenKind::Go);
         let mut function = self.parse_signature();
         self.expect(TokenKind::Semicolon);
@@ -453,11 +419,7 @@ impl Parser<'_> {
         let first_default = params.iter().position(|param| param.default.is_some());
         let after_defaults = params.iter().skip(first_default.unwrap_or(params.len()));
         for param in after_defaults.filter(|param| param.default.is_none()) {
-            self.error_at(
-                codes::UNEXPECTED_TOKEN,
-                param.span,
-                "a parameter without a default value cannot follow one with a default value",
-            );
+            self.report_error(SyntaxError::ParameterAfterDefault, param.span);
         }
 
         params
@@ -494,11 +456,7 @@ impl Parser<'_> {
         };
 
         if !is_literal {
-            self.error_at(
-                codes::INVALID_LITERAL,
-                value.span,
-                "a default value must be a literal: a number, text, character, `true`, `false` or a tag without payload",
-            );
+            self.report_error(SyntaxError::DefaultNotLiteral, value.span);
         }
 
         value
@@ -517,23 +475,17 @@ impl Parser<'_> {
         }
     }
 
-    /// `(props: Type)` or `()`.
-    fn parse_props(&mut self) -> Option<Param> {
-        self.expect(TokenKind::OpenParen);
-        let props = (!self.is_at(TokenKind::CloseParen)).then(|| self.parse_param());
-        self.expect(TokenKind::CloseParen);
-        props
-    }
-
     fn parse_component(&mut self) -> Component {
         let start = self.advance().span;
         let name = self.expect_identifier();
-        let props = self.parse_props();
+        self.expect(TokenKind::OpenParen);
+        let props = (!self.is_at(TokenKind::CloseParen)).then(|| self.parse_param());
+        self.expect(TokenKind::CloseParen);
 
         if self.at_identifier("tsx") {
             self.advance();
         } else {
-            self.error_expected(Expected::Word("tsx"));
+            self.report_expected(Expected::Word("tsx"));
         }
 
         let source = self.parse_raw_block(RawBlockKind::Tsx);
@@ -548,11 +500,11 @@ impl Parser<'_> {
     /// The text between the current `{` and the matching `}`.
     pub(super) fn parse_raw_block(&mut self, kind: RawBlockKind) -> RawText {
         if !self.is_at(TokenKind::OpenBrace) {
-            self.error_expected(Expected::Token(TokenKind::OpenBrace));
+            self.report_expected(Expected::Token(TokenKind::OpenBrace));
 
             return RawText {
                 text: String::new(),
-                span: self.span(self.previous_end, self.previous_end),
+                span: self.missing_span(),
             };
         }
 
@@ -573,7 +525,7 @@ impl Parser<'_> {
             }
             None => {
                 let span = self.span(open, open + 1);
-                self.error_at(UNTERMINATED, span, "this block is never closed");
+                self.report_error(SyntaxError::Unterminated("block"), span);
                 self.jump_to(limit);
             }
         }
@@ -598,10 +550,7 @@ impl Parser<'_> {
     fn parse_global(&mut self) -> Global {
         let keyword = self.advance();
         let name = self.expect_identifier();
-        let type_expr = self
-            .eat(TokenKind::Colon)
-            .is_some()
-            .then(|| self.parse_type());
+        let type_expr = self.eat(TokenKind::Colon).map(|_| self.parse_type());
         self.expect(TokenKind::Equals);
         let value = self.parse_expr();
         self.expect(TokenKind::Semicolon);
@@ -634,6 +583,279 @@ impl Parser<'_> {
         ModuleItem {
             name,
             items,
+            span: self.span_from(start),
+        }
+    }
+}
+
+// Written types
+
+impl Parser<'_> {
+    /// `A | B`, the loosest type operator.
+    pub(super) fn parse_type(&mut self) -> TypeExpr {
+        let first = self.parse_intersection_type();
+        self.parse_union_after(first)
+    }
+
+    fn parse_union_after(&mut self, first: TypeExpr) -> TypeExpr {
+        if !self.is_at(TokenKind::Pipe) {
+            return first;
+        }
+
+        let start = first.span;
+        let mut members = vec![first];
+        while self.eat(TokenKind::Pipe).is_some() {
+            members.push(self.parse_intersection_type());
+        }
+
+        TypeExpr {
+            kind: TypeExprKind::Union(members),
+            span: self.span_from(start),
+        }
+    }
+
+    pub(super) fn parse_intersection_type(&mut self) -> TypeExpr {
+        let first = self.parse_reference_type();
+        if !self.is_at(TokenKind::Ampersand) {
+            return first;
+        }
+
+        let start = first.span;
+        let mut members = vec![first];
+        while self.eat(TokenKind::Ampersand).is_some() {
+            members.push(self.parse_reference_type());
+        }
+
+        TypeExpr {
+            kind: TypeExprKind::Intersection(members),
+            span: self.span_from(start),
+        }
+    }
+
+    pub(super) fn parse_reference_type(&mut self) -> TypeExpr {
+        let start = self.current.span;
+        let outer_depth = self.depth;
+        self.enter(start);
+
+        let type_expr = if self.eat(TokenKind::Ampersand).is_some() {
+            let inner = self.parse_reference_type();
+            TypeExpr {
+                kind: TypeExprKind::Reference(Box::new(inner)),
+                span: self.span_from(start),
+            }
+        } else {
+            self.parse_postfix_type()
+        };
+
+        self.depth = outer_depth;
+        type_expr
+    }
+
+    fn parse_postfix_type(&mut self) -> TypeExpr {
+        let start = self.current.span;
+        let mut type_expr = self.parse_atom_type();
+        while self.eat(TokenKind::OpenBracket).is_some() {
+            self.enter(start);
+            let kind = if self.eat(TokenKind::CloseBracket).is_some() {
+                TypeExprKind::Array(Box::new(type_expr))
+            } else {
+                let index = self.parse_type();
+                self.expect(TokenKind::CloseBracket);
+
+                TypeExprKind::Indexed {
+                    target: Box::new(type_expr),
+                    index: Box::new(index),
+                }
+            };
+
+            type_expr = TypeExpr {
+                kind,
+                span: self.span_from(start),
+            };
+        }
+
+        type_expr
+    }
+
+    fn parse_atom_type(&mut self) -> TypeExpr {
+        let start = self.current.span;
+        let kind = match self.current.kind {
+            TokenKind::Identifier | TokenKind::ColonColon => {
+                let path = self.parse_path();
+
+                let arguments = if !self.is_at(TokenKind::Less) {
+                    Vec::new()
+                } else if self.is_in_cast {
+                    self.try_parse_cast_arguments()
+                } else {
+                    self.parse_type_arguments()
+                };
+
+                TypeExprKind::Path { path, arguments }
+            }
+            TokenKind::Dot => {
+                self.advance();
+                let name = self.expect_word(Expected::TagName);
+                let payload =
+                    self.parse_tag_payload(&name, Self::parse_type, |elements, span| TypeExpr {
+                        kind: TypeExprKind::Tuple(elements),
+                        span,
+                    });
+
+                TypeExprKind::Tag { name, payload }
+            }
+            TokenKind::OpenBrace => TypeExprKind::Duck {
+                fields: self.parse_fields(false),
+            },
+            TokenKind::Fn => self.parse_function_type(),
+            TokenKind::OpenParen => self.parse_parenthesized_or_tuple(
+                Self::parse_type,
+                TypeExprKind::Parenthesized,
+                TypeExprKind::Tuple,
+            ),
+            TokenKind::Go => {
+                self.advance();
+                TypeExprKind::Go(self.parse_string_literal())
+            }
+            TokenKind::TypeOf => {
+                self.advance();
+                TypeExprKind::TypeOf(self.expect_identifier())
+            }
+            // `keyof` binds tighter than `[]`: `keyof User[]` is an array of keys.
+            TokenKind::KeyOf => {
+                self.advance();
+                self.enter(start);
+                TypeExprKind::KeyOf(Box::new(self.parse_atom_type()))
+            }
+            TokenKind::Bang => {
+                self.advance();
+                TypeExprKind::Never
+            }
+            _ => {
+                self.report_expected(Expected::Type);
+
+                if !self.at_closing_token() && !self.is_at(TokenKind::Equals) {
+                    self.advance();
+                }
+
+                TypeExprKind::Error
+            }
+        };
+
+        TypeExpr {
+            kind,
+            span: self.span_from(start),
+        }
+    }
+
+    /// `a::b::c` or `::a::b`
+    pub(super) fn parse_path(&mut self) -> Path {
+        let start = self.current.span;
+        let is_rooted = self.eat(TokenKind::ColonColon).is_some();
+        let mut segments = vec![self.expect_identifier()];
+        while self.is_at(TokenKind::ColonColon) && self.peek(1).kind == TokenKind::Identifier {
+            self.advance();
+            segments.push(self.expect_identifier());
+        }
+
+        Path {
+            is_rooted,
+            segments,
+            span: self.span_from(start),
+        }
+    }
+
+    /// `<T, U>`
+    fn parse_type_arguments(&mut self) -> Vec<TypeExpr> {
+        self.advance();
+        self.parse_list(TokenKind::Greater, Self::parse_type)
+    }
+
+    /// Splits `>=` and `>>=` where a `>` closes type arguments, as in `let ages: Map<String, Int>=...`.
+    pub(super) fn split_greater(&mut self) {
+        if matches!(
+            self.current.kind,
+            TokenKind::GreaterEquals | TokenKind::ShiftRightEquals
+        ) {
+            let start = self.current.span.start as usize;
+            self.current = Token {
+                kind: TokenKind::Greater,
+                span: self.span(start, start + 1),
+            };
+            self.lexer.set_position(start + 1);
+        }
+    }
+
+    /// Tries `<T, U>` in expression position, where `<` may also be a comparison. Resets the parser if it fails.
+    pub(super) fn try_parse_type_arguments(&mut self) -> Option<Vec<TypeExpr>> {
+        let snapshot = self.snapshot();
+        let errors_before = self.error_count;
+        let arguments = self.parse_type_arguments();
+        if self.error_count == errors_before && !arguments.is_empty() {
+            Some(arguments)
+        } else {
+            self.restore(snapshot);
+            None
+        }
+    }
+
+    /// The type arguments in `value as Opt<Int>`. In `size as Int < limit` there are none.
+    fn try_parse_cast_arguments(&mut self) -> Vec<TypeExpr> {
+        let snapshot = self.snapshot();
+        let arguments = self.try_parse_type_arguments();
+
+        // No value can follow a type, so in `f(a as Int < b, c > 0)` both are comparisons.
+        let is_before_value = matches!(
+            self.current.kind,
+            TokenKind::Identifier
+                | TokenKind::OpenParen
+                | TokenKind::Int
+                | TokenKind::String { .. }
+                | TokenKind::FormatString { .. }
+                | TokenKind::Char { .. }
+                | TokenKind::True
+                | TokenKind::False
+        );
+
+        match arguments {
+            Some(arguments) if !is_before_value => arguments,
+            _ => {
+                self.restore(snapshot);
+                Vec::new()
+            }
+        }
+    }
+
+    fn parse_function_type(&mut self) -> TypeExprKind {
+        self.advance();
+
+        let params = match self.expect(TokenKind::OpenParen) {
+            Some(_) => self.parse_list(TokenKind::CloseParen, Self::parse_function_type_param),
+            None => Vec::new(),
+        };
+
+        let return_type = self
+            .eat(TokenKind::ThinArrow)
+            .map(|_| Box::new(self.parse_type()));
+        TypeExprKind::Function {
+            params,
+            return_type,
+        }
+    }
+
+    /// `Type` or `name: Type`
+    fn parse_function_type_param(&mut self) -> FunctionTypeParam {
+        let start = self.current.span;
+        let has_name = self.is_at(TokenKind::Identifier) && self.peek(1).kind == TokenKind::Colon;
+        let name = has_name.then(|| {
+            let name = self.expect_identifier();
+            self.advance();
+            name
+        });
+
+        FunctionTypeParam {
+            name,
+            type_expr: self.parse_type(),
             span: self.span_from(start),
         }
     }

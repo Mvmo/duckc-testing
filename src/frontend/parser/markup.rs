@@ -2,8 +2,7 @@
 //! Every `{ ... }` in children and attribute values is a Duck expression, which can contain markup again.
 
 use super::Parser;
-use crate::diagnostics::codes::{MISMATCHED_CLOSING_TAG, UNEXPECTED_TOKEN, UNTERMINATED};
-use crate::diagnostics::{Diagnostic, Label};
+use super::errors::SyntaxError;
 use crate::frontend::ast::{
     Ident, MarkupAttribute, MarkupAttributeValue, MarkupElement, MarkupNode, StringLiteral,
 };
@@ -51,7 +50,7 @@ impl<'src> Parser<'src> {
                 .map(|found| start + 2 + found + terminator.len());
             let end = end.unwrap_or_else(|| {
                 let span = self.span(start, start + 2);
-                self.error_at(UNTERMINATED, span, "this declaration is never closed");
+                self.report_error(SyntaxError::Unterminated("declaration"), span);
                 self.lexer.end
             });
 
@@ -80,7 +79,7 @@ impl<'src> Parser<'src> {
         *position = name.span.end as usize;
         if self.symbols.text(name.name).ends_with("::") {
             let span = self.span(*position - 2, *position);
-            self.error_at(UNEXPECTED_TOKEN, span, "expected a name after `::`");
+            self.report_error(SyntaxError::NameAfterRoot, span);
         }
 
         let attributes = self.markup_attributes(position);
@@ -92,7 +91,7 @@ impl<'src> Parser<'src> {
             *position += 1;
         } else {
             let span = self.span(start, start + 1);
-            self.error_at(UNTERMINATED, span, "this tag is never closed with `>`");
+            self.report_error(SyntaxError::UnterminatedTag, span);
             *position = self.lexer.end;
         }
 
@@ -217,7 +216,7 @@ impl<'src> Parser<'src> {
         let limit = self.lexer.end;
         if !self.markup_rest(*position).starts_with("</") {
             let span = self.span(element_start, element_start + 1);
-            self.error_at(UNTERMINATED, span, "this markup element is never closed");
+            self.report_error(SyntaxError::Unterminated("markup element"), span);
             *position = limit;
             self.is_recovering = true;
             return None;
@@ -231,37 +230,19 @@ impl<'src> Parser<'src> {
             end += 1;
         } else {
             let span = self.span(tag_start, end);
-            self.error_at(UNEXPECTED_TOKEN, span, "expected `>` after the closing tag");
+            self.report_error(SyntaxError::EndOfClosingTag, span);
         }
 
         *position = end;
 
         let expected = opening.map_or("", |opening| self.symbols.text(opening.name));
         if self.symbols.text(name.name) != expected {
-            let tag_span = self.span(tag_start, end);
+            let opening = opening.cloned().unwrap_or(Ident {
+                name: Symbol::EMPTY,
+                span: self.span(element_start, element_start + 2),
+            });
 
-            let written = if expected.is_empty() {
-                "</>".to_owned()
-            } else {
-                format!("</{expected}>")
-            };
-
-            let mut diagnostic = Diagnostic::error(
-                MISMATCHED_CLOSING_TAG,
-                format!(
-                    "expected `{written}`, found `</{}>`",
-                    self.symbols.text(name.name)
-                ),
-                Label::new(tag_span, format!("expected `{written}`")),
-            );
-
-            diagnostic = match opening {
-                Some(opening) => diagnostic.with_secondary(opening.span, "opened here"),
-                None => diagnostic
-                    .with_secondary(self.span(element_start, element_start + 2), "opened here"),
-            };
-
-            self.report(diagnostic);
+            self.report_wrong_closing_tag(&opening, &name, self.span(tag_start, end));
 
             if self.open_elements.contains(&name.name) {
                 // It closes an outer element, so this one has no closing tag.
@@ -290,7 +271,7 @@ impl<'src> Parser<'src> {
             if name.name == Symbol::EMPTY {
                 let character_len = rest.chars().next().map_or(1, char::len_utf8);
                 let span = self.span(start, start + character_len);
-                self.error_at(UNEXPECTED_TOKEN, span, "expected an attribute name");
+                self.report_error(SyntaxError::AttributeName, span);
                 *position += character_len;
                 continue;
             }
@@ -326,21 +307,14 @@ impl<'src> Parser<'src> {
                 Some(found) => (start + 1, start + 1 + found, start + 2 + found),
                 None => {
                     let span = self.span(start, start + 1);
-                    self.error_at(UNTERMINATED, span, "this attribute value is never closed");
+                    self.report_error(SyntaxError::Unterminated("attribute value"), span);
                     (start + 1, limit, limit)
                 }
             },
             Some('f') if rest[1..].starts_with('"') => {
                 let length = rest[2..].find('"').map_or(rest.len(), |found| found + 3);
                 let span = self.span(start, start + length);
-                let diagnostic = Diagnostic::error(
-                    UNEXPECTED_TOKEN,
-                    "an attribute with a format string needs braces",
-                    Label::new(span, "read as a plain text"),
-                );
-
-                let correction = format!("{{{}}}", &rest[..length]);
-                self.report(diagnostic.with_correction(span, &correction));
+                self.report_format_string_attribute(span);
                 (start, start + length, start + length)
             }
             _ => {

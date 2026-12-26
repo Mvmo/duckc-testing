@@ -1,6 +1,7 @@
 //! Read-only traversal. Override the `visit_*` methods you need and call the matching `walk_*` function to visit the children.
 
-use super::*;
+use super::ast::*;
+use crate::source::Span;
 
 pub trait Visitor {
     fn visit_item(&mut self, item: &Item) {
@@ -210,7 +211,7 @@ fn walk_method<V: Visitor + ?Sized>(visitor: &mut V, method: &Method) {
     walk_function(visitor, &method.function);
 }
 
-pub fn walk_function<V: Visitor + ?Sized>(visitor: &mut V, function: &Function) {
+fn walk_function<V: Visitor + ?Sized>(visitor: &mut V, function: &Function) {
     visitor.visit_span(function.span);
     visitor.visit_ident(&function.name);
     walk_generics(visitor, &function.generics);
@@ -302,7 +303,7 @@ pub fn walk_block<V: Visitor + ?Sized>(visitor: &mut V, block: &Block) {
     }
 }
 
-pub fn walk_binding<V: Visitor + ?Sized>(visitor: &mut V, binding: &Binding) {
+fn walk_binding<V: Visitor + ?Sized>(visitor: &mut V, binding: &Binding) {
     visitor.visit_span(binding.span);
 
     for name in binding.names() {
