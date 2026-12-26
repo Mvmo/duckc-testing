@@ -1,10 +1,10 @@
-//! Hash maps for small keys such as IDs and short names.
-//! The hasher of the standard library protects against chosen keys, which costs time and is not needed here.
+//! Hash maps and sets for small keys such as IDs, where the hash of the standard library is slow.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
 pub type FxHashSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 /// Multiply and rotate, as in Firefox and rustc, with the factor of Fibonacci hashing.
